@@ -1450,6 +1450,7 @@ impl AppRoot {
         self.record_undo();
         let removed = ids.len();
         self.project.items.retain(|item| !ids.contains(&item.id));
+        self.unify_subtitle_heights();
         // 删到最后一张不剩：空白画布回到「适合画布」。
         if self.project.items.is_empty() {
             self.reset_zoom_for_empty_canvas(cx);

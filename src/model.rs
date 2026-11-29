@@ -306,6 +306,12 @@ pub struct Item {
     pub source: SourceImage,
     /// 检测到的字幕块
     pub block: Option<SubtitleBlock>,
+    /// 识别出的每一行原始高度（像素），和 `block.lines` 一一对应。
+    ///
+    /// 字号相同但字形不同时，检测框的上下沿会差十几像素。App 用同尺寸截图里
+    /// 每行高度的中位数统一 `block` 的行高，这里保留原始值好重算。测试直接
+    /// 构造的图片没有识别过程，保持 `None`。
+    pub raw_line_heights: Option<Vec<f32>>,
     pub status: ItemStatus,
     /// 没有自动结果或用户主动选择时保留整张图
     pub keep_whole: bool,

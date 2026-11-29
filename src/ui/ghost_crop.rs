@@ -543,6 +543,7 @@ mod tests {
             height,
             source: crate::model::SourceImage::Pixels(Arc::new(RgbImage::new(1, 1))),
             block: Some(crate::model::SubtitleBlock { lines }),
+            raw_line_heights: None,
             status: ItemStatus::Ready,
             keep_whole: false,
             manual: None,

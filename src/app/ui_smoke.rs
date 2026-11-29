@@ -76,6 +76,7 @@ fn test_item(id: ItemId, width: u32, height: u32, lines: Vec<LineBox>) -> Item {
         } else {
             None
         },
+        raw_line_heights: None,
         status: if has_lines {
             ItemStatus::Ready
         } else {
@@ -86,6 +87,53 @@ fn test_item(id: ItemId, width: u32, height: u32, lines: Vec<LineBox>) -> Item {
         analysis: Default::default(),
         fingerprint: Default::default(),
     }
+}
+
+#[test]
+fn detection_unifies_subtitle_band_height_for_same_size_images() {
+    let mut cx = TestAppContext::single();
+    let (view, cx) = cx.add_window_view(AppRoot::new);
+    install_items(
+        cx,
+        &view,
+        vec![
+            test_item(1, 1000, 1000, vec![line(400.0, 500.0)]),
+            test_item(2, 1000, 1000, vec![line(390.0, 530.0)]),
+            test_item(3, 1000, 1000, vec![line(390.0, 530.0)]),
+        ],
+    );
+
+    // 直接走识别结果回填的入口：三张同尺寸图，行高分别是 100、140、140。
+    cx.update_window_entity(&view, |root, _window, _cx| {
+        for (id, y0, y1) in [(1, 400.0, 500.0), (2, 390.0, 530.0), (3, 390.0, 530.0)] {
+            root.apply_detection(
+                id,
+                Default::default(),
+                Ok(Some(SubtitleBlock {
+                    lines: vec![line(y0, y1)],
+                })),
+            );
+        }
+    });
+
+    let bands: Vec<u32> = cx.read_entity(&view, |root, _| {
+        crate::imaging::crop::resolve(&root.project)
+            .into_iter()
+            .filter_map(|inclusion| match inclusion {
+                crate::imaging::crop::Inclusion::Crop(band) => Some(band.height()),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(bands.len(), 3);
+    assert_eq!(bands[1], bands[2], "两张非首图应得到一样高的字幕带");
+    let height = cx.read_entity(&view, |root, _| {
+        root.project.items[1].block.as_ref().unwrap().lines[0].height()
+    });
+    assert!(
+        (height - 140.0).abs() < 0.01,
+        "行高应取 100、140、140 的中位数 140，实际 {height}"
+    );
 }
 
 /// 测试直接整批替换 project.items，绕过了 push_source_with 里 next_id 的自增。

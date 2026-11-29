@@ -1569,6 +1569,7 @@ mod tests {
                     image::RgbImage::from_pixel(3200, 2400, image::Rgb([40, 40, 44])),
                 )),
                 block: None,
+                raw_line_heights: None,
                 status: crate::model::ItemStatus::NoSubtitle,
                 keep_whole: true,
                 manual: None,
