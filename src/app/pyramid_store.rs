@@ -403,6 +403,7 @@ mod tests {
             height: 1000,
             source: crate::model::SourceImage::Pixels(Arc::new(RgbImage::new(2, 1))),
             block: None,
+            raw_line_heights: None,
             status: crate::model::ItemStatus::Ready,
             keep_whole: false,
             manual: None,

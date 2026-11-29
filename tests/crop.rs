@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use gistpic_creator::imaging::crop::{
-    CropBand, Inclusion, band_for_block, manual_band_for_item, resolve, subject_band_for_block,
+    CropBand, Inclusion, apply_unified_line_heights, band_for_block, manual_band_for_item, resolve,
+    subject_band_for_block, unified_line_heights,
 };
 use gistpic_creator::model::{
     Item, ItemStatus, LineBox, ManualBand, Mode, Project, Settings, SourceImage, SubtitleBlock,
@@ -28,6 +29,7 @@ fn item(id: u64, block: Option<SubtitleBlock>, keep_whole: bool) -> Item {
         height: IMAGE_HEIGHT,
         source: SourceImage::Pixels(Arc::new(RgbImage::new(8, IMAGE_HEIGHT))),
         block,
+        raw_line_heights: None,
         status: ItemStatus::Ready,
         keep_whole,
         manual: None,
@@ -170,6 +172,117 @@ fn default_bleed_is_quarter_character_height() {
     .expect("应得到裁剪带");
     assert_eq!(band.y0, 1870);
     assert_eq!(band.y1, 2119);
+}
+
+#[test]
+fn unifies_subtitle_heights_for_images_of_the_same_size() {
+    let mut project = Project::default();
+    // 两张图字号一样，但字形不同，检测框高度一个 100、一个 140；中心都在 950。
+    let mut short = item(
+        1,
+        Some(block(vec![line(100.0, 900.0, 1100.0, 1000.0)])),
+        false,
+    );
+    short.raw_line_heights = Some(vec![100.0]);
+    let mut tall = item(
+        2,
+        Some(block(vec![line(120.0, 880.0, 1120.0, 1020.0)])),
+        false,
+    );
+    tall.raw_line_heights = Some(vec![140.0]);
+    project.items.push(short);
+    project.items.push(tall);
+
+    let unified = unified_line_heights(&project);
+    assert_eq!(unified.get(&(3840, IMAGE_HEIGHT, 0)), Some(&120.0));
+
+    for item in &mut project.items {
+        let raw = item.raw_line_heights.clone().expect("测试图应有原始行高");
+        let block = item.block.take().expect("测试图应有字幕块");
+        item.block = Some(apply_unified_line_heights(
+            &block,
+            &raw,
+            item.size(),
+            &unified,
+        ));
+    }
+
+    let bands: Vec<CropBand> = project
+        .items
+        .iter()
+        .map(|item| {
+            band_for_block(item.block.as_ref().unwrap(), false, 0.25, item.size()).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        bands[0].height(),
+        bands[1].height(),
+        "同尺寸图片的字幕裁剪带高度应一致"
+    );
+    assert_eq!(
+        project.items[0].block.as_ref().unwrap().lines[0].center_y(),
+        950.0
+    );
+    assert_eq!(
+        project.items[1].block.as_ref().unwrap().lines[0].center_y(),
+        950.0
+    );
+}
+
+#[test]
+fn unifies_each_image_size_and_line_index_separately() {
+    let mut project = Project::default();
+    let mut first = item(
+        1,
+        Some(block(vec![
+            line(100.0, 900.0, 1100.0, 1000.0),
+            line(110.0, 1030.0, 1090.0, 1090.0),
+        ])),
+        false,
+    );
+    first.raw_line_heights = Some(vec![100.0, 60.0]);
+    let mut second = item(
+        2,
+        Some(block(vec![
+            line(120.0, 880.0, 1120.0, 1020.0),
+            line(130.0, 1020.0, 1110.0, 1120.0),
+        ])),
+        false,
+    );
+    second.raw_line_heights = Some(vec![140.0, 100.0]);
+    // 尺寸不同的图不跟上面两张共用一套行高。
+    let mut other_size = item(3, Some(block(vec![line(10.0, 100.0, 20.0, 180.0)])), false);
+    other_size.width = 1920;
+    other_size.height = 1080;
+    other_size.raw_line_heights = Some(vec![80.0]);
+    project.items.push(first);
+    project.items.push(second);
+    project.items.push(other_size);
+
+    let unified = unified_line_heights(&project);
+    assert_eq!(unified.get(&(3840, IMAGE_HEIGHT, 0)), Some(&120.0));
+    assert_eq!(unified.get(&(3840, IMAGE_HEIGHT, 1)), Some(&80.0));
+    assert!(!unified.contains_key(&(1920, 1080, 0)), "单张图不参与统一");
+
+    for item in &mut project.items {
+        let raw = item.raw_line_heights.clone().unwrap();
+        let block = item.block.take().unwrap();
+        item.block = Some(apply_unified_line_heights(
+            &block,
+            &raw,
+            item.size(),
+            &unified,
+        ));
+    }
+
+    let first_block = project.items[0].block.as_ref().unwrap();
+    assert_eq!(first_block.lines[0].height(), 120.0);
+    assert_eq!(first_block.lines[1].height(), 80.0);
+    let second_block = project.items[1].block.as_ref().unwrap();
+    assert_eq!(second_block.lines[0].height(), 120.0);
+    assert_eq!(second_block.lines[1].height(), 80.0);
+    let other_block = project.items[2].block.as_ref().unwrap();
+    assert_eq!(other_block.lines[0].height(), 80.0, "单张图的框应保持原样");
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use image::RgbImage;
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
 use rten::Model;
+use rten_imageproc::RotatedRect;
 use thiserror::Error;
 
 use crate::i18n::Language;
@@ -25,6 +26,12 @@ const DETECTION_MODEL_BYTES: &[u8] = include_bytes!("../../assets/text-detection
 /// [pad_to_detection_input]。单元测试会核对这两个常量跟模型的实际输入形状一致。
 const DETECTION_INPUT_WIDTH: u32 = 600;
 const DETECTION_INPUT_HEIGHT: u32 = 800;
+/// 同一行里两个词的横向间隔超过字高的这个倍数，就当成两块分开的文字。
+///
+/// OCR 的版面分析按水平位置把词归成一行，画面边缘的水印、logo 也可能被塞进
+/// 字幕这一行。字幕的字间距最多半个字高，留到 1.5 倍已经足够宽；超过这个
+/// 间隔的两段文字不应该用同一个上下边界。
+const LINE_CLUSTER_GAP_HEIGHTS: f32 = 1.5;
 
 #[derive(Debug, Error)]
 pub enum DetectError {
@@ -119,31 +126,89 @@ impl SubtitleDetector {
 
         let mut boxes = Vec::with_capacity(line_groups.len());
         for line in &line_groups {
-            let mut min_x = f32::MAX;
-            let mut min_y = f32::MAX;
-            let mut max_x = f32::MIN;
-            let mut max_y = f32::MIN;
-            for word in line {
-                for corner in word.corners() {
-                    min_x = min_x.min(corner.x);
-                    min_y = min_y.min(corner.y);
-                    max_x = max_x.max(corner.x);
-                    max_y = max_y.max(corner.y);
+            for cluster in split_line_clusters(line) {
+                if let Some(line_box) = line_box_of(&cluster) {
+                    boxes.push(line_box);
                 }
-            }
-            if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
-                boxes.push(LineBox {
-                    x0: min_x,
-                    y0: min_y,
-                    x1: max_x,
-                    y1: max_y,
-                });
             }
         }
         Ok(boxes)
     }
 }
 
+/// 把 OCR 归成一行、但横向隔得很远的词拆成几段。
+///
+/// 一段字幕里的字间距不会超过一个半字高；画面另一侧的水印、台标和字幕之间
+/// 往往隔着大半个画面宽。不拆开的话，字幕框会把水印的上下边界一起并进来。
+fn split_line_clusters(line: &[RotatedRect]) -> Vec<Vec<RotatedRect>> {
+    let mut words = line.to_vec();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    if words.len() == 1 {
+        return vec![words];
+    }
+    words.sort_by(|a, b| {
+        word_horizontal_bounds(a)
+            .0
+            .total_cmp(&word_horizontal_bounds(b).0)
+    });
+
+    // 用所有词高度的中位数当字号估计，避免个别误检把阈值撑得太大。
+    let mut heights: Vec<f32> = words
+        .iter()
+        .map(|word| word.height().max(1.0))
+        .collect();
+    heights.sort_by(f32::total_cmp);
+    let median_height = heights[heights.len() / 2];
+    let max_gap = median_height * LINE_CLUSTER_GAP_HEIGHTS;
+
+    let mut clusters: Vec<Vec<RotatedRect>> = Vec::new();
+    let mut current: Vec<RotatedRect> = Vec::new();
+    let mut current_right = f32::MIN;
+    for word in words {
+        let (left, right) = word_horizontal_bounds(&word);
+        if !current.is_empty() && left - current_right > max_gap {
+            clusters.push(std::mem::take(&mut current));
+            current_right = f32::MIN;
+        }
+        current_right = current_right.max(right);
+        current.push(word);
+    }
+    if !current.is_empty() {
+        clusters.push(current);
+    }
+    clusters
+}
+
+fn word_horizontal_bounds(word: &RotatedRect) -> (f32, f32) {
+    word.corners().iter().fold(
+        (f32::MAX, f32::MIN),
+        |(left, right), corner| (left.min(corner.x), right.max(corner.x)),
+    )
+}
+
+/// 一段词的外接矩形；完全落在原图外的词由 classify 的夹紧逻辑丢弃。
+fn line_box_of(words: &[RotatedRect]) -> Option<LineBox> {
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for word in words {
+        for corner in word.corners() {
+            min_x = min_x.min(corner.x);
+            min_y = min_y.min(corner.y);
+            max_x = max_x.max(corner.x);
+            max_y = max_y.max(corner.y);
+        }
+    }
+    (min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y).then_some(LineBox {
+        x0: min_x,
+        y0: min_y,
+        x1: max_x,
+        y1: max_y,
+    })
+}
 /// 把图片补到检测模型要求的输入尺寸，多出来的部分复制图片自己的边缘像素。
 ///
 /// ocrs 遇到比模型输入小的图会用纯黑补齐。纯黑会在内容底边形成一条硬边，
@@ -182,6 +247,7 @@ fn pad_to_detection_input(rgb: &RgbImage) -> Cow<'_, RgbImage> {
 mod tests {
     use super::*;
     use image::Rgb;
+    use rten_imageproc::{PointF, RectF, Vec2};
 
     /// 造一张每个像素颜色都不一样的图，补出来的像素复制了谁一眼能看出来。
     fn gradient(width: u32, height: u32) -> RgbImage {
@@ -241,6 +307,60 @@ mod tests {
         assert_eq!(padded.dimensions(), source.dimensions());
     }
 
+    fn word(x0: f32, y0: f32, x1: f32, y1: f32) -> RotatedRect {
+        RotatedRect::from_rect(RectF::from_tlbr(y0, x0, y1, x1))
+    }
+
+    #[test]
+    fn splits_words_that_are_far_apart_horizontally() {
+        let subtitle = vec![
+            word(100.0, 1700.0, 300.0, 1810.0),
+            word(320.0, 1700.0, 520.0, 1810.0),
+        ];
+        assert_eq!(
+            split_line_clusters(&subtitle).len(),
+            1,
+            "正常的字间距不应该拆开"
+        );
+
+        let mut with_watermark = subtitle;
+        with_watermark.push(word(2200.0, 1600.0, 2300.0, 1900.0));
+        let clusters = split_line_clusters(&with_watermark);
+        assert_eq!(clusters.len(), 2, "隔着大半张画面的水印应该单独成段");
+        assert_eq!(clusters[0].len(), 2);
+        assert_eq!(clusters[1].len(), 1);
+    }
+
+    #[test]
+    fn line_box_stays_on_the_subtitle_after_splitting() {
+        let line = vec![
+            word(100.0, 1700.0, 300.0, 1810.0),
+            word(320.0, 1700.0, 520.0, 1810.0),
+            word(2200.0, 1500.0, 2300.0, 1950.0),
+        ];
+        let boxes: Vec<LineBox> = split_line_clusters(&line)
+            .iter()
+            .filter_map(|cluster| line_box_of(cluster))
+            .collect();
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes[0].y0, 1700.0);
+        assert_eq!(boxes[0].y1, 1810.0);
+        assert_eq!(boxes[1].y0, 1500.0);
+        assert_eq!(boxes[1].y1, 1950.0);
+    }
+
+    #[test]
+    fn rotated_word_uses_its_own_axis_for_gap() {
+        // 竖排的水印块：rect 宽 60、高 160，旋转后算横向边界仍然用角点。
+        let rotated = RotatedRect::new(
+            PointF::from_yx(1750.0, 2250.0),
+            Vec2::from_yx(0.0, 1.0),
+            60.0,
+            160.0,
+        );
+        let line = vec![word(100.0, 1700.0, 500.0, 1810.0), rotated];
+        assert_eq!(split_line_clusters(&line).len(), 2);
+    }
     #[test]
     fn detection_input_size_matches_constants() {
         let model = Model::load_static_slice(DETECTION_MODEL_BYTES).expect("内嵌模型应能加载");

@@ -1203,6 +1203,7 @@ impl AppRoot {
                     item.analysis = AnalysisState::NotNeeded;
                     item.status = ItemStatus::Ready;
                     item.block = None;
+                    item.raw_line_heights = None;
                     item.keep_whole = true;
                 }
             }
@@ -1218,6 +1219,9 @@ impl AppRoot {
                 let item = &mut self.project.items[index];
                 match cached {
                     Some(block) => {
+                        item.raw_line_heights = block
+                            .as_ref()
+                            .map(|block| block.lines.iter().map(|line| line.height()).collect());
                         item.keep_whole = block.is_none();
                         item.status = if block.is_some() {
                             ItemStatus::Ready
@@ -1235,6 +1239,7 @@ impl AppRoot {
                     }
                 }
             }
+            self.unify_subtitle_heights();
             if needs_detection {
                 self.start_detection(cx);
             }
@@ -1484,6 +1489,7 @@ impl AppRoot {
         self.project
             .items
             .retain(|item| !removed_ids.contains(&item.id));
+        self.unify_subtitle_heights();
         // 删到最后一张不剩：空白画布回到「适合画布」。
         if self.project.items.is_empty() {
             self.reset_zoom_for_empty_canvas(cx);
@@ -1764,6 +1770,7 @@ impl AppRoot {
         }
         // 撤销/重做之后历史还在用，不能当“清空后的旧历史”处理。
         self.undo_history_stale = false;
+        self.unify_subtitle_heights();
         self.selected_ids.retain(|id| valid_ids.contains(id));
         if !self
             .project
@@ -2231,6 +2238,7 @@ impl AppRoot {
             height,
             source,
             block: None,
+            raw_line_heights: None,
             status: ItemStatus::Ready,
             keep_whole: true,
             manual: None,
@@ -2249,6 +2257,9 @@ impl AppRoot {
             item.analysis = AnalysisState::NotNeeded;
             Added::Plain
         } else if let Some(cached) = self.detection_cache.get(&fingerprint) {
+            item.raw_line_heights = cached
+                .as_ref()
+                .map(|block| block.lines.iter().map(|line| line.height()).collect());
             item.block = cached.clone();
             item.status = if item.block.is_some() {
                 ItemStatus::Ready
@@ -2294,6 +2305,7 @@ impl AppRoot {
         }
         self.record_undo();
         self.project.items.push(item);
+        self.unify_subtitle_heights();
         // 导入只加图，不碰当前选择：用户选中别的图时导入新图，选择应该留在原图。
         self.crop_drag = None;
         let count = self.project.items.len();
@@ -2431,23 +2443,53 @@ impl AppRoot {
         item.analysis = AnalysisState::Analyzed;
         match result {
             Ok(Some(block)) => {
+                item.raw_line_heights =
+                    Some(block.lines.iter().map(|line| line.height()).collect());
                 item.block = Some(block);
                 item.status = ItemStatus::Ready;
                 item.keep_whole = false;
             }
             Ok(None) => {
                 item.block = None;
+                item.raw_line_heights = None;
                 item.status = ItemStatus::NoSubtitle;
                 item.keep_whole = true;
             }
             Err(err) => {
                 item.block = None;
+                item.raw_line_heights = None;
                 item.status = ItemStatus::Failed(err.localized(self.language));
                 item.keep_whole = true;
             }
         }
         if let Some(cached) = cacheable {
             self.detection_cache.insert(fingerprint, cached);
+        }
+        self.unify_subtitle_heights();
+    }
+
+    /// 同一尺寸截图里，字幕每行的高度取中位数再统一，行的中心不动。
+    ///
+    /// 识别框贴着每张图里实际出现的字：字号一样，但有的字带长竖、有的字只有
+    /// 一横，检测框的上下沿就会差十几像素。不统一的话，拼出来的长图里每张
+    /// 字幕带高低不齐。只处理有原始高度的自动识别结果；手动框选本来就不用
+    /// 自动裁剪带，测试直接构造的图也没有原始高度。
+    fn unify_subtitle_heights(&mut self) {
+        let unified = crop::unified_line_heights(&self.project);
+        if unified.is_empty() {
+            return;
+        }
+        for item in &mut self.project.items {
+            let normalized = {
+                let Some(block) = item.block.as_ref() else {
+                    continue;
+                };
+                let Some(raw) = item.raw_line_heights.as_deref() else {
+                    continue;
+                };
+                crop::apply_unified_line_heights(block, raw, item.size(), &unified)
+            };
+            item.block = Some(normalized);
         }
     }
 

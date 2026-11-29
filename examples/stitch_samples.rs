@@ -47,6 +47,7 @@ fn main() {
             first.y1,
             block.lines.len()
         );
+        let raw_line_heights = block.lines.iter().map(|line| line.height()).collect();
         project.items.push(Item {
             id: index as u64 + 1,
             name: (*relative).to_string(),
@@ -54,6 +55,7 @@ fn main() {
             height,
             source: SourceImage::Pixels(std::sync::Arc::new(rgb)),
             block: Some(block),
+            raw_line_heights: Some(raw_line_heights),
             status: ItemStatus::Ready,
             keep_whole: false,
             manual: None,

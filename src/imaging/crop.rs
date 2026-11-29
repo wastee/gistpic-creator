@@ -1,6 +1,10 @@
 //! 裁剪带推导：根据字幕块、出血位、第一张规则或用户手动框选，算出每张图要保留的矩形范围。
 
-use crate::model::{AnalysisState, Item, ItemStatus, ManualBand, Mode, Project, Settings, SubtitleBlock};
+use std::collections::HashMap;
+
+use crate::model::{
+    AnalysisState, Item, ItemStatus, LineBox, ManualBand, Mode, Project, Settings, SubtitleBlock,
+};
 
 /// 要保留的矩形范围（原图像素）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -196,6 +200,83 @@ pub fn resolve(project: &Project) -> Vec<Inclusion> {
         result.push(inclusion);
     }
     result
+}
+
+/// 同一尺寸图片里，每一行字幕统一后的高度。键是（图片宽, 图片高, 行号）。
+pub type UnifiedLineHeights = HashMap<(u32, u32, usize), f32>;
+
+/// 收集项目里每张图的原始行高，按（尺寸, 行号）分组取中位数。
+///
+/// 用中位数而不是平均值：个别图会把水印、桌面亮边并进字幕框，算出来的高度
+/// 明显偏大；中位数只受多数正常图影响。组里少于两张图时没有统一的意义，跳过。
+pub fn unified_line_heights(project: &Project) -> UnifiedLineHeights {
+    let mut samples: HashMap<(u32, u32, usize), Vec<f32>> = HashMap::new();
+    for item in &project.items {
+        let Some(heights) = item.raw_line_heights.as_ref() else {
+            continue;
+        };
+        for (index, height) in heights.iter().enumerate() {
+            if !height.is_finite() || *height <= 0.0 {
+                continue;
+            }
+            samples
+                .entry((item.width, item.height, index))
+                .or_default()
+                .push(*height);
+        }
+    }
+
+    let mut unified = UnifiedLineHeights::new();
+    for (key, mut values) in samples {
+        if values.len() < 2 {
+            continue;
+        }
+        values.sort_by(f32::total_cmp);
+        let middle = values.len() / 2;
+        let median = if values.len() % 2 == 0 {
+            (values[middle - 1] + values[middle]) * 0.5
+        } else {
+            values[middle]
+        };
+        unified.insert(key, median);
+    }
+    unified
+}
+
+/// 把字幕块每一行的高度换成同一尺寸组的统一值，行的中心不动。
+///
+/// 没有对应统一值的行保持原样；`raw_heights` 用来确认行数和识别结果对得上，
+/// 避免把测试里手工构造的块也改掉。
+pub fn apply_unified_line_heights(
+    block: &SubtitleBlock,
+    raw_heights: &[f32],
+    image_size: (u32, u32),
+    unified: &UnifiedLineHeights,
+) -> SubtitleBlock {
+    let lines = block
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if index >= raw_heights.len() {
+                return *line;
+            }
+            let Some(height) = unified
+                .get(&(image_size.0, image_size.1, index))
+                .copied()
+            else {
+                return *line;
+            };
+            let center = line.center_y();
+            LineBox {
+                x0: line.x0,
+                y0: center - height * 0.5,
+                x1: line.x1,
+                y1: center + height * 0.5,
+            }
+        })
+        .collect();
+    SubtitleBlock { lines }
 }
 
 /// 这张图是否参与输出。

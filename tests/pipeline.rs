@@ -44,6 +44,7 @@ fn load_item(id: u64, relative: &str) -> Item {
         height,
         source: SourceImage::Pixels(std::sync::Arc::new(rgb)),
         block: Some(block),
+        raw_line_heights: None,
         status: ItemStatus::Ready,
         keep_whole: false,
         manual: None,
